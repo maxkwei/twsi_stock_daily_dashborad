@@ -23,10 +23,10 @@
   ],
   "usVix": {
     "date": "2026-11-30",
-    "price": 23.95,
-    "change": 0.14,
-    "changePercent": 0.59,
-    "score": 57.3,
+    "price": 23.75,
+    "change": -0.06,
+    "changePercent": -0.25,
+    "score": 58.0,
     "status": "貪婪"
   },
   "twVix": {
@@ -2458,6 +2458,6 @@
       41119.55
     ]
   },
-  "updatedAt": "2026-11-30 21:52:20",
+  "updatedAt": "2026-11-30 22:07:22",
   "dataDate": "2026-11-30"
 }
