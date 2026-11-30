@@ -1,7 +1,9 @@
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta
+from io import StringIO
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -28,7 +30,8 @@ def fetch_with_retry(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36"
-        )
+        ),
+        "Referer": "https://www.taifex.com.tw/cht/7/vix",
     }
     merged_headers = {**default_headers, **(headers or {})}
     last_err: Exception | None = None
@@ -115,8 +118,51 @@ def load_and_merge_tw_vix_history(new_map: dict[str, float]) -> dict[str, float]
     return sorted_history
 
 
+def _normalize_date_str(raw: str) -> str:
+    s = raw.replace("/", "-").strip()
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+    if not m:
+        return ""
+    y, mo, d = m.groups()
+    return f"{int(y):04d}-{int(mo):02d}-{int(d):02d}"
+
+
+def _parse_vix_from_html_tables(html_text: str, max_date: str) -> dict[str, float]:
+    """嘗試從 HTML 表格擷取日期與數值。"""
+    parsed: dict[str, float] = {}
+    if "<table" not in html_text.lower():
+        return parsed
+
+    try:
+        tables = pd.read_html(StringIO(html_text))
+    except Exception:
+        return parsed
+
+    for df in tables:
+        if df is None or df.empty or df.shape[1] < 2:
+            continue
+        for _, row in df.iterrows():
+            cells = [str(c).strip() for c in row.tolist() if pd.notna(c)]
+            date_val = ""
+            num_val: float | None = None
+            for cell in cells:
+                norm_d = _normalize_date_str(cell)
+                if norm_d and not date_val:
+                    date_val = norm_d
+                    continue
+                clean_num = cell.replace(",", "").strip()
+                if re.match(r"^\d{1,3}(?:\.\d+)?$", clean_num):
+                    v = float(clean_num)
+                    if 5.0 <= v <= 150.0:
+                        num_val = v
+            if date_val and date_val <= max_date and num_val is not None:
+                parsed[date_val] = num_val
+
+    return parsed
+
+
 def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
-    """向期交所抓取台股 VIX 歷史／近期資料（回傳 { 'YYYY-MM-DD': float }）。"""
+    """向期交所抓取台股 VIX 歷史／近期資料（支援 JSON 與 HTML 表格容錯）。"""
     url = "https://www.taifex.com.tw/cht/7/getVixData"
     resp = fetch_with_retry(url, timeout=25, retries=3, backoff=2.0)
 
@@ -139,7 +185,7 @@ def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            raw_date = (
+            raw_date = _normalize_date_str(
                 str(
                     row.get("date")
                     or row.get("日期")
@@ -147,8 +193,6 @@ def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
                     or row.get("tradeDate")
                     or ""
                 )
-                .replace("/", "-")
-                .strip()
             )
             raw_val = (
                 row.get("vix")
@@ -164,9 +208,21 @@ def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
                         series[raw_date] = val
                 except ValueError:
                     continue
-    except Exception as e:
-        print(f"  解析台股 VIX 回應失敗: {e}")
+        if series:
+            return series
+    except Exception:
+        pass
 
+    html_series = _parse_vix_from_html_tables(resp.text, max_date)
+    if html_series:
+        return html_series
+
+    ct = resp.headers.get("Content-Type", "")
+    snippet = resp.text[:250].replace("\n", " ").strip()
+    print(
+        f"  解析台股 VIX 回應失敗（status={resp.status_code}, "
+        f"content-type={ct}）: {snippet or '<empty>'}"
+    )
     return series
 
 
