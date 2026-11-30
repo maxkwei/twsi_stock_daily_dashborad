@@ -406,8 +406,9 @@ def fetch_tw_vix_data(trading_iso_dates, max_date):
   )
   change = round(latest_val - prev_val, 2)
   change_pct = round((change / prev_val) * 100.0, 2) if prev_val else 0.0
-  gauge_score = vix_to_gauge_score(latest_val)
-
+  #gauge_score = vix_to_gauge_score(latest_val)
+  gauge_score = vix_to_gauge_score(latest_val, low_vix=14.0, high_vix=65.0)
+    
   tw_info = {
       "date": latest_date,
       "price": latest_val,
