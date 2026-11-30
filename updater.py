@@ -95,14 +95,16 @@ def load_and_merge_tw_vix_history(new_map: dict[str, float]) -> dict[str, float]
             if isinstance(loaded, dict):
                 for k, v in loaded.items():
                     if isinstance(k, str) and isinstance(v, (int, float)):
-                        history[k] = float(v)
+                        val = float(v)
+                        if not np.isnan(val) and val > 0:
+                            history[k] = round(val, 2)
             else:
                 print(f"  警告: {HISTORY_FILE} 根節點非 dict，已重置。")
         except Exception as e:
             print(f"  讀取 {HISTORY_FILE} 略過: {e}")
 
     for date_str, val in new_map.items():
-        if val is not None and not np.isnan(val):
+        if val is not None and not np.isnan(val) and float(val) > 0:
             history[date_str] = round(float(val), 2)
 
     sorted_history = dict(sorted(history.items(), key=lambda item: item[0]))
@@ -114,49 +116,76 @@ def load_and_merge_tw_vix_history(new_map: dict[str, float]) -> dict[str, float]
 
 
 def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
-    """
-    向期交所抓取台股 VIX 歷史／近期資料（回傳 { 'YYYY-MM-DD': float }）。
-    期交所查詢端點偶爾調整欄位或參數，這裡做安全容錯解析。
-    """
+    """向期交所抓取台股 VIX 歷史／近期資料（回傳 { 'YYYY-MM-DD': float }）。"""
     url = "https://www.taifex.com.tw/cht/7/getVixData"
     resp = fetch_with_retry(url, timeout=25, retries=3, backoff=2.0)
 
     series: dict[str, float] = {}
     try:
         payload = resp.json()
-        rows = payload if isinstance(payload, list) else payload.get("data", [])
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            rows = (
+                payload.get("data")
+                or payload.get("rows")
+                or payload.get("list")
+                or payload.get("vixData")
+                or []
+            )
+        else:
+            rows = []
+
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            raw_date = str(
-                row.get("date") or row.get("日期") or row.get("txd") or ""
-            ).replace("/", "-").strip()
+            raw_date = (
+                str(
+                    row.get("date")
+                    or row.get("日期")
+                    or row.get("txd")
+                    or row.get("tradeDate")
+                    or ""
+                )
+                .replace("/", "-")
+                .strip()
+            )
             raw_val = (
                 row.get("vix")
                 or row.get("收盤指數")
                 or row.get("close")
                 or row.get("value")
+                or row.get("indexValue")
             )
             if raw_date and raw_date <= max_date and raw_val is not None:
                 try:
-                    series[raw_date] = float(str(raw_val).replace(",", "").strip())
+                    val = float(str(raw_val).replace(",", "").strip())
+                    if val > 0:
+                        series[raw_date] = val
                 except ValueError:
                     continue
-    except Exception:
-        # 若非 JSON 格式可在此擴充 HTML/CSV 解析
-        pass
+    except Exception as e:
+        print(f"  解析台股 VIX 回應失敗: {e}")
 
     return series
 
 
-def build_tw_vix_block(max_date: str) -> tuple[dict, dict[str, float]]:
+def build_tw_vix_block(
+    max_date: str, fallback_block: dict | None = None
+) -> tuple[dict | None, dict[str, float]]:
     """組裝 data.json 所需的 twVix 區塊，並回傳合併後的完整歷史字典。"""
-    fetched = fetch_taifex_tw_vix_series(max_date)
-    merged = load_and_merge_tw_vix_history(fetched)
+    fetched: dict[str, float] = {}
+    try:
+        fetched = fetch_taifex_tw_vix_series(max_date)
+    except Exception as e:
+        print(f"  抓取台股 VIX 失敗，改以既有歷史紀錄處理: {e}")
 
+    merged = load_and_merge_tw_vix_history(fetched)
     valid_items = [(d, v) for d, v in merged.items() if d <= max_date]
+
     if not valid_items:
-        raise RuntimeError("查無可用的台股 VIX 歷史或當日資料")
+        print("  ⚠️ 查無可用的台股 VIX 歷史或當日資料，沿用既有 twVix 區塊。")
+        return fallback_block, merged
 
     latest_date, latest_val = valid_items[-1]
     prev_val = valid_items[-2][1] if len(valid_items) >= 2 else latest_val
@@ -228,10 +257,6 @@ def main() -> None:
     max_date = effective_max_date(now_tw)
     print(f"基準收盤上限日期（台灣時間 14:00 判定）: {max_date}")
 
-    tw_vix_block, _ = build_tw_vix_block(max_date)
-    us_vix_block = fetch_us_vix_block(max_date)
-
-    # 讀取既有 data.json 做增量更新，避免覆蓋其他已抓好的欄位
     existing_data: dict = {}
     if os.path.exists(DATA_FILE):
         try:
@@ -242,9 +267,16 @@ def main() -> None:
         except Exception as e:
             print(f"  讀取既有 {DATA_FILE} 略過: {e}")
 
+    tw_vix_block, _ = build_tw_vix_block(max_date, existing_data.get("twVix"))
+    us_vix_block = fetch_us_vix_block(max_date)
+
     existing_data["updatedAt"] = now_tw.strftime("%Y-%m-%d %H:%M:%S")
-    existing_data["dataDate"] = tw_vix_block["date"]
-    existing_data["twVix"] = tw_vix_block
+    if tw_vix_block is not None:
+        existing_data["twVix"] = tw_vix_block
+        existing_data["dataDate"] = tw_vix_block["date"]
+    else:
+        existing_data["dataDate"] = us_vix_block["date"]
+
     existing_data["usVix"] = us_vix_block
 
     with open(DATA_FILE, "w", encoding="utf-8") as f:
