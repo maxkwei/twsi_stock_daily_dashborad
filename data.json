@@ -6,6 +6,11 @@
   "sentimentStatus": "中性",
   "sentimentScores": [
     {
+            "name": "漲跌家數",
+            "score": 6.2,
+            "detail": "漲 117／跌 1782（上市 58／1000＋上櫃 59／782）"
+    },
+    {
       "name": "大盤RSI",
       "score": 59.2,
       "detail": "加權指數 RSI(6)"
