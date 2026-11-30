@@ -1,9 +1,7 @@
-import datetime
 import json
 import os
-import re
-import sys
 import time
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -11,19 +9,9 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-TZ_TW = ZoneInfo("Asia/Taipei")
-TW_VIX_HISTORY_FILE = "tw_vix_history.json"
-DATA_OUTPUT_FILE = "data.json"
-
-DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Referer": "https://www.taifex.com.tw/",
-}
+TW_TZ = ZoneInfo("Asia/Taipei")
+HISTORY_FILE = "tw_vix_history.json"
+DATA_FILE = "data.json"
 
 
 def fetch_with_retry(
@@ -32,120 +20,241 @@ def fetch_with_retry(
     headers: dict | None = None,
     timeout: int = 25,
     retries: int = 3,
-    delay: float = 2.0,
-    verify: bool = True,
+    backoff: float = 2.0,
 ) -> requests.Response:
-    merged_headers = {**DEFAULT_HEADERS, **(headers or {})}
+    """帶重試與退避的 HTTP GET，可緩解偶發 DNS 失敗或連線逾時。"""
+    default_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+    merged_headers = {**default_headers, **(headers or {})}
     last_err: Exception | None = None
+
     for attempt in range(1, retries + 1):
         try:
             resp = requests.get(
-                url,
-                params=params,
-                headers=merged_headers,
-                timeout=timeout,
-                verify=verify,
+                url, params=params, headers=merged_headers, timeout=timeout
             )
             resp.raise_for_status()
             return resp
         except Exception as exc:
             last_err = exc
             if attempt < retries:
-                sleep_sec = delay * attempt
-                print(f"    重試 ({attempt}/{retries - 1}) 於 {sleep_sec:.1f}s 後: {exc}")
+                sleep_sec = backoff * attempt
+                print(
+                    f"  [Retry {attempt}/{retries}] 請求失敗 ({url}): {exc}，"
+                    f"{sleep_sec:.1f}s 後重試..."
+                )
                 time.sleep(sleep_sec)
+
     assert last_err is not None
     raise last_err
 
 
-def effective_max_date(now_tw: datetime.datetime | None = None) -> str:
-    """
-    台灣時間 14:00 以前，當天尚未完成收盤結算，上限日期為前一日；
-    14:00（含）以後，上限日期為當日。
-    """
-    now = now_tw or datetime.datetime.now(TZ_TW)
-    if now.hour < 14:
-        target = (now - datetime.timedelta(days=1)).date()
-    else:
-        target = now.date()
-    return target.strftime("%Y-%m-%d")
+def effective_max_date(now_tw: datetime | None = None) -> str:
+    """台灣時間 14:00 前以昨日為上限，14:00 後以當日為上限。"""
+    now = now_tw or datetime.now(TW_TZ)
+    cutoff = now.replace(hour=14, minute=0, second=0, microsecond=0)
+    target_dt = now if now >= cutoff else (now - timedelta(days=1))
+    return target_dt.strftime("%Y-%m-%d")
 
 
 def vix_to_gauge_score(
-    vix_val: float,
-    low_vix: float = 12.0,
-    high_vix: float = 40.0,
+    vix_val: float, low_vix: float = 12.0, high_vix: float = 40.0
 ) -> float:
-    """
-    VIX 愈低代表市場愈偏貪婪（分數高），VIX 愈高代表愈恐懼（分數低）。
-    台股 VIX 波動區間通常較寬，建議呼叫時傳入 low_vix=14.0, high_vix=65.0。
-    """
+    """將 VIX 轉換為 0~100 儀表板分數（VIX 越低越樂觀、越高越恐懼）。"""
     if high_vix <= low_vix:
         return 50.0
     raw = (high_vix - float(vix_val)) / (high_vix - low_vix) * 100.0
     return round(float(np.clip(raw, 0.0, 100.0)), 1)
 
 
-def vix_to_status(vix_val: float) -> str:
-    if vix_val >= 50:
-        return "極度恐懼"
-    if vix_val >= 35:
-        return "恐懼"
-    if vix_val >= 22:
-        return "中性"
-    if vix_val >= 16:
+def vix_status_label(score: float) -> str:
+    if score >= 75:
+        return "極度貪婪"
+    if score >= 55:
         return "貪婪"
-    return "極度貪婪"
+    if score >= 45:
+        return "中性"
+    if score >= 25:
+        return "恐懼"
+    return "極度恐懼"
 
 
-def rsi(series: pd.Series, period: int = 6) -> float:
-    s = pd.Series(series, dtype=float).dropna()
-    if len(s) < period + 1:
-        return 50.0
-    delta = s.diff()
-    gain = delta.clip(lower=0.0)
-    loss = (-delta.clip(upper=0.0))
-    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    last_gain = float(avg_gain.iloc[-1])
-    last_loss = float(avg_loss.iloc[-1])
-    if last_loss == 0.0:
-        return 100.0 if last_gain > 0.0 else 50.0
-    rs = last_gain / last_loss
-    val = 100.0 - (100.0 / (1.0 + rs))
-    return round(float(np.clip(val, 0.0, 100.0)), 1)
-
-
-def load_and_merge_tw_vix_history(new_map: dict[str, float], max_date: str) -> dict[str, float]:
+def load_and_merge_tw_vix_history(new_map: dict[str, float]) -> dict[str, float]:
+    """讀取現有合法 JSON 歷史紀錄，合併新抓到的日期後寫回 JSON 檔。"""
     history: dict[str, float] = {}
-    if os.path.exists(TW_VIX_HISTORY_FILE):
+
+    if os.path.exists(HISTORY_FILE):
         try:
-            with open(TW_VIX_HISTORY_FILE, "r", encoding="utf-8") as f:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 for k, v in loaded.items():
-                    if isinstance(k, str) and k <= max_date and v is not None:
-                        history[k] = round(float(v), 2)
-        except Exception as exc:
-            print(f"  讀取 {TW_VIX_HISTORY_FILE} 略過: {exc}")
+                    if isinstance(k, str) and isinstance(v, (int, float)):
+                        history[k] = float(v)
+            else:
+                print(f"  警告: {HISTORY_FILE} 根節點非 dict，已重置。")
+        except Exception as e:
+            print(f"  讀取 {HISTORY_FILE} 略過: {e}")
 
-    for k, v in new_map.items():
-        if isinstance(k, str) and k <= max_date and v is not None:
-            history[k] = round(float(v), 2)
+    for date_str, val in new_map.items():
+        if val is not None and not np.isnan(val):
+            history[date_str] = round(float(val), 2)
 
-    sorted_history = dict(sorted(history.items(), key=lambda x: x[0]))
-    with open(TW_VIX_HISTORY_FILE, "w", encoding="utf-8") as f:
+    sorted_history = dict(sorted(history.items(), key=lambda item: item[0]))
+
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted_history, f, ensure_ascii=False, indent=2)
+
     return sorted_history
 
 
-def fetch_finmind(dataset: str, data_id: str | None, start_date: str, end_date: str) -> pd.DataFrame:
-    url = "https://api.finmindtrade.com/api/v4/data"
-    params = {
-        "dataset": dataset,
-        "start_date": start_date,
-        "end_date": end_date,
+def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
+    """
+    向期交所抓取台股 VIX 歷史／近期資料（回傳 { 'YYYY-MM-DD': float }）。
+    期交所查詢端點偶爾調整欄位或參數，這裡做安全容錯解析。
+    """
+    url = "https://www.taifex.com.tw/cht/7/getVixData"
+    resp = fetch_with_retry(url, timeout=25, retries=3, backoff=2.0)
+
+    series: dict[str, float] = {}
+    try:
+        payload = resp.json()
+        rows = payload if isinstance(payload, list) else payload.get("data", [])
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            raw_date = str(
+                row.get("date") or row.get("日期") or row.get("txd") or ""
+            ).replace("/", "-").strip()
+            raw_val = (
+                row.get("vix")
+                or row.get("收盤指數")
+                or row.get("close")
+                or row.get("value")
+            )
+            if raw_date and raw_date <= max_date and raw_val is not None:
+                try:
+                    series[raw_date] = float(str(raw_val).replace(",", "").strip())
+                except ValueError:
+                    continue
+    except Exception:
+        # 若非 JSON 格式可在此擴充 HTML/CSV 解析
+        pass
+
+    return series
+
+
+def build_tw_vix_block(max_date: str) -> tuple[dict, dict[str, float]]:
+    """組裝 data.json 所需的 twVix 區塊，並回傳合併後的完整歷史字典。"""
+    fetched = fetch_taifex_tw_vix_series(max_date)
+    merged = load_and_merge_tw_vix_history(fetched)
+
+    valid_items = [(d, v) for d, v in merged.items() if d <= max_date]
+    if not valid_items:
+        raise RuntimeError("查無可用的台股 VIX 歷史或當日資料")
+
+    latest_date, latest_val = valid_items[-1]
+    prev_val = valid_items[-2][1] if len(valid_items) >= 2 else latest_val
+    change = round(latest_val - prev_val, 2)
+    change_pct = round((change / prev_val) * 100.0, 2) if prev_val else 0.0
+
+    # 台股 VIX 區間校準為 14.0 ~ 65.0，避免高波動時分數直接卡死在 0.0
+    score = vix_to_gauge_score(latest_val, low_vix=14.0, high_vix=65.0)
+    status = vix_status_label(score)
+
+    print(
+        f"  台股 VIX 累積序列範圍: {valid_items[0][0]} ~ {latest_date} "
+        f"（共 {len(valid_items)} 筆）"
+    )
+
+    block = {
+        "date": latest_date,
+        "price": round(latest_val, 2),
+        "change": change,
+        "changePercent": change_pct,
+        "score": score,
+        "status": status,
+        "history": [
+            {"date": d, "value": round(v, 2)} for d, v in valid_items[-90:]
+        ],
     }
-    if data_id:
-        params["data_id"] = data_id
-    resp = fetch_with_retry(url, params=params, timeout=25,
+    return block, merged
+
+
+def fetch_us_vix_block(max_date: str) -> dict:
+    """抓取美股 ^VIX 並以 12.0 ~ 40.0 計算儀表板分數。"""
+    end_dt = (
+        datetime.strptime(max_date, "%Y-%m-%d") + timedelta(days=1)
+    ).strftime("%Y-%m-%d")
+    df = yf.download(
+        "^VIX", start="2026-07-01", end=end_dt, progress=False, auto_adjust=False
+    )
+    if df is None or df.empty:
+        raise RuntimeError("yfinance ^VIX 無資料")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        closes = df["Close"].iloc[:, 0].dropna()
+    else:
+        closes = df["Close"].dropna()
+
+    if closes.empty:
+        raise RuntimeError("yfinance ^VIX 收盤價為空")
+
+    latest_idx = closes.index[-1]
+    latest_date = pd.Timestamp(latest_idx).strftime("%Y-%m-%d")
+    latest_val = float(closes.iloc[-1])
+    prev_val = float(closes.iloc[-2]) if len(closes) >= 2 else latest_val
+    change = round(latest_val - prev_val, 2)
+    change_pct = round((change / prev_val) * 100.0, 2) if prev_val else 0.0
+
+    score = vix_to_gauge_score(latest_val, low_vix=12.0, high_vix=40.0)
+    return {
+        "date": latest_date,
+        "price": round(latest_val, 2),
+        "change": change,
+        "changePercent": change_pct,
+        "score": score,
+        "status": vix_status_label(score),
+    }
+
+
+def main() -> None:
+    now_tw = datetime.now(TW_TZ)
+    max_date = effective_max_date(now_tw)
+    print(f"基準收盤上限日期（台灣時間 14:00 判定）: {max_date}")
+
+    tw_vix_block, _ = build_tw_vix_block(max_date)
+    us_vix_block = fetch_us_vix_block(max_date)
+
+    # 讀取既有 data.json 做增量更新，避免覆蓋其他已抓好的欄位
+    existing_data: dict = {}
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    existing_data = loaded
+        except Exception as e:
+            print(f"  讀取既有 {DATA_FILE} 略過: {e}")
+
+    existing_data["updatedAt"] = now_tw.strftime("%Y-%m-%d %H:%M:%S")
+    existing_data["dataDate"] = tw_vix_block["date"]
+    existing_data["twVix"] = tw_vix_block
+    existing_data["usVix"] = us_vix_block
+
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(existing_data, f, ensure_ascii=False, indent=2)
+
+    print(
+        f"✅ [{now_tw.strftime('%Y-%m-%d %H:%M')}] {DATA_FILE} 已更新"
+        f"（資料日期 {existing_data['dataDate']}）"
+    )
+
+
+if __name__ == "__main__":
+    main()
