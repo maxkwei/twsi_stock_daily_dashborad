@@ -1,43 +1,65 @@
-name: Daily Stock Data Update
+name: Update Taiwan Stock Daily Dashboard
 
 on:
   schedule:
-    # UTC 時間 10:05 等於台灣時間 (UTC+8) 18:05
-    - cron: '5 10 * * *'
+    # UTC 07:00 = 台灣時間 (UTC+8) 15:00（台股盤後資料更新時段）
+    - cron: "0 7 * * 1-5"
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: twsi-stock-daily-dashboard
+  cancel-in-progress: false
 
 jobs:
   update-data:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 10
+
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
-        run: pip install requests pandas numpy yfinance
-
-      - name: Debug TAIFEX VIX response structure
-        continue-on-error: true
         run: |
-          python test_vix.py
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests yfinance lxml html5lib
 
-      - name: Run update script
-        run: python updater.py
-
-      - name: Commit and push changes
+      - name: Ensure tw_vix_history.json is valid JSON
         run: |
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-          git add data.json tw_vix_history.json
-          if ! git diff --staged --quiet; then
-            git commit -m "Auto update stock data"
-            git pull --rebase --autostash origin main
-            git push
+          if [ ! -f tw_vix_history.json ]; then
+            echo "{}" > tw_vix_history.json
           fi
+          python -c 'import json; d = json.load(open("tw_vix_history.json", encoding="utf-8")); assert isinstance(d, dict)'
+
+      - name: Run updater.py
+        env:
+          TZ: Asia/Taipei
+        run: |
+          python updater.py
+
+      - name: Commit and push data.json and tw_vix_history.json
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add data.json tw_vix_history.json
+
+          if git diff --staged --quiet; then
+            echo "No changes to data.json or tw_vix_history.json; skip commit."
+            exit 0
+          fi
+
+          git commit -m "chore(data): update stock dashboard and TW VIX history ($(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M'))"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
