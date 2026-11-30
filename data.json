@@ -6,9 +6,9 @@
   "sentimentStatus": "中性",
   "sentimentScores": [
     {
-            "name": "漲跌家數",
-            "score": 6.2,
-            "detail": "漲 117／跌 1782（上市 58／1000＋上櫃 59／782）"
+      "name": "漲跌家數",
+      "score": 6.2,
+      "detail": "漲 117／跌 1782（上市 58／1000＋上櫃 59／782）"
     },
     {
       "name": "大盤RSI",
@@ -28,10 +28,10 @@
   ],
   "usVix": {
     "date": "2026-11-30",
-    "price": 22.78,
-    "change": -1.03,
-    "changePercent": -4.33,
-    "score": 61.5,
+    "price": 22.47,
+    "change": -1.34,
+    "changePercent": -5.63,
+    "score": 62.6,
     "status": "貪婪"
   },
   "twVix": {
@@ -2463,6 +2463,6 @@
       41119.55
     ]
   },
-  "updatedAt": "2026-12-01 00:31:01",
+  "updatedAt": "2026-12-01 01:47:08",
   "dataDate": "2026-11-30"
 }
