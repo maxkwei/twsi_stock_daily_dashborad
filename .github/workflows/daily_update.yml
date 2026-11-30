@@ -9,9 +9,8 @@ on:
 jobs:
   update-data:
     runs-on: ubuntu-latest
-        permissions:
+    permissions:
       contents: write
-
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -31,6 +30,9 @@ jobs:
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-          git add data.json
-          git diff --staged --quiet || git commit -m "Auto update stock data"
-          git push
+          git add data.json tw_vix_history.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto update stock data"
+            git pull --rebase --autostash origin main
+            git push
+          fi
