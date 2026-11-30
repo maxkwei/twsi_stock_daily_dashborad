@@ -31,7 +31,7 @@ def fetch_with_retry(
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36"
         ),
-        "Referer": "https://www.taifex.com.tw/cht/7/vix",
+        "Referer": "https://www.taifex.com.tw/",
     }
     merged_headers = {**default_headers, **(headers or {})}
     last_err: Exception | None = None
@@ -119,6 +119,7 @@ def load_and_merge_tw_vix_history(new_map: dict[str, float]) -> dict[str, float]
 
 
 def _normalize_date_str(raw: str) -> str:
+    """將 YYYY/MM/DD 或 YYYY-MM-DD 統一轉為 YYYY-MM-DD。"""
     s = raw.replace("/", "-").strip()
     m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
     if not m:
@@ -128,9 +129,9 @@ def _normalize_date_str(raw: str) -> str:
 
 
 def _parse_vix_from_html_tables(html_text: str, max_date: str) -> dict[str, float]:
-    """嘗試從 HTML 表格擷取日期與數值。"""
+    """從網頁 HTML 表格擷取 { 'YYYY-MM-DD': float }。"""
     parsed: dict[str, float] = {}
-    if "<table" not in html_text.lower():
+    if not html_text or "<table" not in html_text.lower():
         return parsed
 
     try:
@@ -150,80 +151,81 @@ def _parse_vix_from_html_tables(html_text: str, max_date: str) -> dict[str, floa
                 if norm_d and not date_val:
                     date_val = norm_d
                     continue
-                clean_num = cell.replace(",", "").strip()
-                if re.match(r"^\d{1,3}(?:\.\d+)?$", clean_num):
-                    v = float(clean_num)
+                cleaned = cell.replace(",", "").strip()
+                if re.match(r"^\d{1,3}(?:\.\d+)?$", cleaned):
+                    v = float(cleaned)
                     if 5.0 <= v <= 150.0:
                         num_val = v
             if date_val and date_val <= max_date and num_val is not None:
-                parsed[date_val] = num_val
+                parsed[date_val] = round(num_val, 2)
+
+    return parsed
+
+
+def _parse_vix_from_text_lines(text: str, max_date: str) -> dict[str, float]:
+    """當頁面無標準 HTML table 標籤時，嘗試從文字行擷取日期與 VIX 數值。"""
+    parsed: dict[str, float] = {}
+    if not text:
+        return parsed
+
+    plain = re.sub(r"<[^>]+>", " ", text)
+    for line in plain.splitlines():
+        date_matches = re.findall(r"\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b", line)
+        if not date_matches:
+            continue
+        norm_d = _normalize_date_str(date_matches[0])
+        if not norm_d or norm_d > max_date:
+            continue
+
+        nums: list[float] = []
+        for token in re.findall(r"\b\d{1,3}(?:\.\d+)?\b", line.replace(",", "")):
+            # 排除日期組成數字的干擾
+            if token in norm_d.split("-"):
+                continue
+            v = float(token)
+            if 5.0 <= v <= 150.0:
+                nums.append(v)
+        if nums:
+            parsed[norm_d] = round(nums[0], 2)
 
     return parsed
 
 
 def fetch_taifex_tw_vix_series(max_date: str) -> dict[str, float]:
-    """向期交所抓取台股 VIX 歷史／近期資料（支援 JSON 與 HTML 表格容錯）。"""
-    url = "https://www.taifex.com.tw/cht/7/getVixData"
-    resp = fetch_with_retry(url, timeout=25, retries=3, backoff=2.0)
+    """
+    向期交所抓取台股 VIX 頁面並解析出 { 'YYYY-MM-DD': float }。
+    先嘗試 HTML 表格解析，再以文字行解析作為備援；若仍無資料則印出狀態與片段。
+    """
+    candidate_urls = [
+        "https://www.taifex.com.tw/cht/7/vix",
+        "https://www.taifex.com.tw/enl/eng7/vixMinNew",
+    ]
 
-    series: dict[str, float] = {}
-    try:
-        payload = resp.json()
-        if isinstance(payload, list):
-            rows = payload
-        elif isinstance(payload, dict):
-            rows = (
-                payload.get("data")
-                or payload.get("rows")
-                or payload.get("list")
-                or payload.get("vixData")
-                or []
+    for url in candidate_urls:
+        try:
+            resp = fetch_with_retry(
+                url,
+                headers={"Referer": "https://www.taifex.com.tw/cht/7/vix"},
+                timeout=25,
+                retries=3,
+                backoff=2.0,
             )
-        else:
-            rows = []
+            parsed = _parse_vix_from_html_tables(resp.text, max_date)
+            if not parsed:
+                parsed = _parse_vix_from_text_lines(resp.text, max_date)
+            if parsed:
+                return parsed
 
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            raw_date = _normalize_date_str(
-                str(
-                    row.get("date")
-                    or row.get("日期")
-                    or row.get("txd")
-                    or row.get("tradeDate")
-                    or ""
-                )
+            ct = resp.headers.get("Content-Type", "")
+            snippet = resp.text[:250].replace("\n", " ").strip()
+            print(
+                f"  [{url}] 未解析出台股 VIX 資料（status={resp.status_code}, "
+                f"content-type={ct}）: {snippet or '<empty>'}"
             )
-            raw_val = (
-                row.get("vix")
-                or row.get("收盤指數")
-                or row.get("close")
-                or row.get("value")
-                or row.get("indexValue")
-            )
-            if raw_date and raw_date <= max_date and raw_val is not None:
-                try:
-                    val = float(str(raw_val).replace(",", "").strip())
-                    if val > 0:
-                        series[raw_date] = val
-                except ValueError:
-                    continue
-        if series:
-            return series
-    except Exception:
-        pass
+        except Exception as exc:
+            print(f"  [{url}] 抓取台股 VIX 頁面失敗: {exc}")
 
-    html_series = _parse_vix_from_html_tables(resp.text, max_date)
-    if html_series:
-        return html_series
-
-    ct = resp.headers.get("Content-Type", "")
-    snippet = resp.text[:250].replace("\n", " ").strip()
-    print(
-        f"  解析台股 VIX 回應失敗（status={resp.status_code}, "
-        f"content-type={ct}）: {snippet or '<empty>'}"
-    )
-    return series
+    return {}
 
 
 def build_tw_vix_block(
