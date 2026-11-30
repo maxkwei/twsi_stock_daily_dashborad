@@ -23,6 +23,11 @@ jobs:
       - name: Install dependencies
         run: pip install requests pandas numpy yfinance
 
+      - name: Debug TAIFEX VIX response structure
+        continue-on-error: true
+        run: |
+          python test_vix.py
+
       - name: Run update script
         run: python updater.py
 
